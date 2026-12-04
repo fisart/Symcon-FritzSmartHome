@@ -23,11 +23,14 @@ if (!class_exists('AFPortalSessionV1', false)) {
                 || !is_int($backend) || $backend <= 0) {
                 throw new RuntimeException('Native portal backend binding unavailable.');
             }
-            $pattern = '/(?:^|;\s*)__Host-SECB_' . $backend . '=([A-Za-z0-9_-]{43})(?=;|$)/';
-            if (preg_match_all($pattern, (string)($_SERVER['HTTP_COOKIE'] ?? ''), $matches) !== 1) {
-                throw new RuntimeException('Native portal session cookie missing or ambiguous.');
+            foreach (['__Host-SECBP_', '__Host-SECB_'] as $prefix) {
+                $pattern = '/(?:^|;\s*)' . $prefix . $backend . '=([A-Za-z0-9_-]{43})(?=;|$)/';
+                $count = preg_match_all($pattern, (string)($_SERVER['HTTP_COOKIE'] ?? ''), $matches);
+                if ($count === 0) continue;
+                if ($count !== 1) throw new RuntimeException('Native portal session cookie missing or ambiguous.');
+                return $matches[1][0];
             }
-            return $matches[1][0];
+            throw new RuntimeException('Native portal session cookie missing or ambiguous.');
         }
     }
 }
