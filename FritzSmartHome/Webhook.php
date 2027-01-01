@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require_once __DIR__ . '/../libs/PortalSession.php';
 require_once __DIR__ . '/../libs/SystemPortalNavigation.php';
+require_once __DIR__ . '/EnergyHistory.php';
 
 
 /** HTTPS-only, passkey-protected FRITZ! device web console. */
@@ -231,6 +232,7 @@ trait FritzSmartHomeWebhook
                 $item['powerW'] = isset($device->powermeter->power) && is_numeric((string)$device->powermeter->power)
                     ? round((float)$device->powermeter->power / 1000, 2) : null;
                 $item['energyKWh'] = isset($device->powermeter->energy) && is_numeric((string)$device->powermeter->energy)
+                    && (float)$device->powermeter->energy >= 0 && is_finite((float)$device->powermeter->energy)
                     ? round((float)$device->powermeter->energy / 1000, 3) : null;
                 $item['temperature'] = isset($device->temperature->celsius) && is_numeric((string)$device->temperature->celsius)
                     ? (float)$device->temperature->celsius / 10 : null;
@@ -240,6 +242,36 @@ trait FritzSmartHomeWebhook
         usort($items, static function(array $a, array $b): int { return strnatcasecmp($a['name'], $b['name']); });
         $this->webTrace($trace, 'AHA inventory received: ' . count($items) . ' controllable devices');
         return ['credentials'=>$c,'sid'=>$sid,'devices'=>$items];
+    }
+
+    /** Resolve the existing socket counter by its stable AIN-derived ident.
+     *  Read only; never create, enable, reset or reaggregate archive variables here.
+     */
+    private function webSocketEnergyHistory(array $device, int $now, array $archives): array
+    {
+        $unknown = ['energyTodayKWh'=>null, 'energy30DaysKWh'=>null];
+        if (($device['type'] ?? '') !== 'socket' || !isset($device['energyKWh'])
+            || !function_exists('AC_GetLoggedValues') || !function_exists('AC_GetLoggingStatus')) return $unknown;
+        try {
+            $ain = $device['ain'];
+            $parent = @IPS_GetObjectIDByIdent('Device_' . substr(sha1($ain), 0, 16), $this->InstanceID);
+            if (!$parent) return $unknown;
+            $variable = @IPS_GetObjectIDByIdent($this->vid($ain, 'EnergyKWh'), $parent);
+            if (!$variable || !IPS_VariableExists($variable)) return $unknown;
+            $active = [];
+            foreach ($archives as $archive) {
+                if (AC_GetLoggingStatus($archive, $variable)) $active[] = $archive;
+            }
+            if (count($active) !== 1) return $unknown;
+            $archive = $active[0];
+            $read = static function(int $from, int $to, int $limit) use ($archive, $variable) {
+                return AC_GetLoggedValues($archive, $variable, $from, $to, $limit);
+            };
+            return FritzEnergyHistory::periods($read, $now, (float)$device['energyKWh'],
+                new DateTimeZone(date_default_timezone_get()));
+        } catch (Throwable $e) {
+            return $unknown;
+        }
     }
 
     private function webBulkCommand(array $payload): array
@@ -425,7 +457,18 @@ trait FritzSmartHomeWebhook
             }
             if (($query['view'] ?? '') === 'state') {
                 $snapshot = $this->webInventory();
-                return $reply(200, ['instanceID'=>$this->InstanceID,'updated'=>date('c'),'devices'=>$snapshot['devices']]);
+                $now = time();
+                $archives = [];
+                try {
+                    $archives = IPS_GetInstanceListByModuleID('{43192F0B-135B-4CE7-A0A7-1475603F3060}');
+                } catch (Throwable $e) { /* History is optional; controls remain usable. */ }
+                foreach ($snapshot['devices'] as &$device) {
+                    if ($device['type'] === 'socket') {
+                        $device += $this->webSocketEnergyHistory($device, $now, is_array($archives) ? $archives : []);
+                    }
+                }
+                unset($device);
+                return $reply(200, ['instanceID'=>$this->InstanceID,'updated'=>date('c', $now),'devices'=>$snapshot['devices']]);
             }
             if (isset($query['view'])) return $reply(404, ['error'=>'Unknown view.']);
             $nonce = base64_encode(random_bytes(24));

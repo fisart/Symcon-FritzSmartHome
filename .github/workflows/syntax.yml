@@ -23,6 +23,8 @@ jobs:
         run: php tests/battery_parsing.php
       - name: Verify POST diagnostics and switch outcomes
         run: php tests/web_post_trace.php
+      - name: Verify socket energy history
+        run: php tests/energy_history.php
       - name: Check embedded dashboard JavaScript
         run: |
           python3 - <<'PY'
