@@ -71,3 +71,7 @@ Regression scenarios reside in `tests/battery_parsing.php` and are executed by G
 ## Web switching diagnostics (0.1.4 / build 5)
 
 Enable **DebugEnabled** on the FRITZ! Smart Home instance and retry the switch from the HTTPS page. In the IP-Symcon log, filter for `FRITZ! Smart Home #<instance ID>` and `Web POST`. Each POST has a random request ID (also returned in `X-Fritz-Request-ID`), tracing passkey authorization, request origin/CSRF checks, JSON decoding, AHA login, device matching, command response, switch read-back and final HTTP status. Device identifiers are hashed; credentials, cookies, tokens, request bodies and raw AVM responses are not logged. Ordinary GET and inventory polling do not produce new trace lines. If no request trace appears, check that DebugEnabled is on and inspect the browser's network status for the POST; the request may never have reached the module. Disable DebugEnabled when finished if no longer needed.
+
+### Compatibility fix (0.1.5 / build 6)
+
+The Symcon web server may supply the JSON media type in `HTTP_CONTENT_TYPE` instead of `CONTENT_TYPE`. The webhook accepts either alias, including a charset parameter, and rejects missing, malformed, non-JSON or conflicting media types. The POST trace records which alias was accepted or rejected without recording its raw value. Berlin Production instance 14706 previously returned HTTP 415 after successful passkey and CSRF validation, so the AVM command was never sent.
