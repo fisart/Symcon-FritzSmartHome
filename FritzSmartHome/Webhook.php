@@ -101,28 +101,77 @@ trait FritzSmartHomeWebhook
             $this->ReadAttributeString('WebCSRFKey'));
     }
 
-    private function webValidPOST(array $server, int $vault): bool
+    // Only POST requests are traced; polling and GET page loads remain quiet.
+    // Never pass headers, cookies, tokens, raw payloads, URLs or exception text here.
+    private function webTrace(string $trace, string $message): void
     {
-        $expected = $this->webOrigin('https://' . ($server['HTTP_HOST'] ?? ''));
-        if ($expected === '' || $expected !== $this->webOrigin((string)IPS_GetProperty($vault, 'PortalOrigin'))
-            || $this->webOrigin((string)($server['HTTP_ORIGIN'] ?? '')) !== $expected
-            || ($server['HTTP_SEC_FETCH_SITE'] ?? 'same-origin') !== 'same-origin') return false;
-        $token = (string)($server['HTTP_X_FRITZ_CSRF'] ?? '');
-        $slot = (int)floor(time() / 3600);
-        return $token !== '' && (
-            hash_equals($this->webCSRF($vault, $slot), $token)
-            || hash_equals($this->webCSRF($vault, $slot - 1), $token));
+        if ($trace === '') return;
+        try {
+            if (!$this->ReadPropertyBoolean('DebugEnabled')) return;
+            IPS_LogMessage('FRITZ! Smart Home #' . $this->InstanceID, 'Web POST ' . $trace . ': ' . $message);
+        } catch (Throwable $e) {
+            // Diagnostics must never interrupt the command or authorization checks.
+        }
     }
 
-    private function webInventory(): array
+    private function webSwitchResult(?string $value): string
     {
+        return $value === null ? 'failed/null' : (in_array($value, ['0', '1'], true) ? $value : 'unexpected');
+    }
+
+    private function webValidPOST(array $server, int $vault, string $trace = ''): bool
+    {
+        $expected = $this->webOrigin('https://' . ($server['HTTP_HOST'] ?? ''));
+        if ($expected === '' || $expected !== $this->webOrigin((string)IPS_GetProperty($vault, 'PortalOrigin'))) {
+            $this->webTrace($trace, 'POST rejected: request host does not match portal origin');
+            return false;
+        }
+        if ($this->webOrigin((string)($server['HTTP_ORIGIN'] ?? '')) !== $expected) {
+            $this->webTrace($trace, 'POST rejected: Origin header missing or mismatched');
+            return false;
+        }
+        if (($server['HTTP_SEC_FETCH_SITE'] ?? 'same-origin') !== 'same-origin') {
+            $this->webTrace($trace, 'POST rejected: Sec-Fetch-Site is not same-origin');
+            return false;
+        }
+        $token = (string)($server['HTTP_X_FRITZ_CSRF'] ?? '');
+        $slot = (int)floor(time() / 3600);
+        if ($token === '') {
+            $this->webTrace($trace, 'POST rejected: CSRF header missing');
+            return false;
+        }
+        try {
+            $valid = hash_equals($this->webCSRF($vault, $slot), $token)
+                || hash_equals($this->webCSRF($vault, $slot - 1), $token);
+        } catch (Throwable $e) {
+            $this->webTrace($trace, 'POST rejected: CSRF session binding could not be established');
+            throw $e;
+        }
+        $this->webTrace($trace, $valid ? 'Origin and CSRF accepted' : 'POST rejected: CSRF token mismatch or expired');
+        return $valid;
+    }
+
+    private function webInventory(string $trace = ''): array
+    {
+        $this->webTrace($trace, 'Reading FRITZ!Box credentials');
         $c = $this->credentials();
-        if ($c === null) throw new RuntimeException('FRITZ!Box credentials unavailable.');
+        if ($c === null) {
+            $this->webTrace($trace, 'Credentials unavailable');
+            throw new RuntimeException('FRITZ!Box credentials unavailable.');
+        }
+        $this->webTrace($trace, 'Credentials available; starting AHA login');
         $sid = $this->login($c);
-        if ($sid === null) throw new RuntimeException('FRITZ!Box login failed.');
+        if ($sid === null) {
+            $this->webTrace($trace, 'AHA login failed');
+            throw new RuntimeException('FRITZ!Box login failed.');
+        }
+        $this->webTrace($trace, 'AHA login accepted; requesting device inventory');
         $raw = $this->aha($c, $sid, 'getdevicelistinfos');
         $xml = $raw === null ? false : @simplexml_load_string($raw);
-        if ($xml === false) throw new RuntimeException('FRITZ!Box discovery failed.');
+        if ($xml === false) {
+            $this->webTrace($trace, 'AHA device inventory unavailable or invalid XML');
+            throw new RuntimeException('FRITZ!Box discovery failed.');
+        }
         $items = [];
         foreach ($xml->device as $device) {
             $ain = trim((string)$device['identifier']);
@@ -161,6 +210,7 @@ trait FritzSmartHomeWebhook
             $items[] = $item;
         }
         usort($items, static function(array $a, array $b): int { return strnatcasecmp($a['name'], $b['name']); });
+        $this->webTrace($trace, 'AHA inventory received: ' . count($items) . ' controllable devices');
         return ['credentials'=>$c,'sid'=>$sid,'devices'=>$items];
     }
 
@@ -181,14 +231,16 @@ trait FritzSmartHomeWebhook
             'report'=>$result];
     }
 
-    private function webCommand(array $payload): array
+    private function webCommand(array $payload, string $trace = ''): array
     {
         if (array_diff(array_keys($payload), ['action','ain','value'])
             || !is_string($payload['action'] ?? null)
             || !is_string($payload['ain'] ?? null)) throw new InvalidArgumentException('Invalid command.');
         $ain = trim($payload['ain']);
         if ($ain === '' || strlen($ain) > 80) throw new InvalidArgumentException('Invalid AIN.');
-        $state = $this->webInventory();
+        $action = $payload['action'];
+        $this->webTrace($trace, 'Command type: ' . (in_array($action, ['switch','setpoint','mode'], true) ? $action : 'unsupported'));
+        $state = $this->webInventory($trace);
         $matched = null;
         foreach ($state['devices'] as $device) {
             if (preg_replace('/\\s+/u','',$device['ain']) === preg_replace('/\\s+/u','',$ain)) {
@@ -196,35 +248,50 @@ trait FritzSmartHomeWebhook
                 break;
             }
         }
-        if ($matched === null) throw new InvalidArgumentException('Device not found on this FRITZ!Box.');
-        if (!$matched['online']) throw new RuntimeException('Device is offline.');
-        $action = $payload['action'];
+        if ($matched === null) {
+            $this->webTrace($trace, 'Command rejected: device not found');
+            throw new InvalidArgumentException('Device not found on this FRITZ!Box.');
+        }
+        // Hash the AIN so repeated traces can be correlated without logging raw identifiers.
+        $deviceRef = substr(hash('sha256', preg_replace('/\s+/u', '', $matched['ain'])), 0, 12);
+        $this->webTrace($trace, 'Matched device ' . $deviceRef . ' type=' . $matched['type'] . ' online=' . ($matched['online'] ? 'yes' : 'no'));
+        if (!$matched['online']) {
+            $this->webTrace($trace, 'Command rejected: device offline');
+            throw new RuntimeException('Device is offline.');
+        }
         $value = $payload['value'] ?? null;
         if ($action === 'switch' && $matched['type'] === 'socket' && is_bool($value)) {
             $command = $value ? 'setswitchon' : 'setswitchoff';
             $expected = $value ? '1' : '0';
+            $this->webTrace($trace, 'Sending AHA ' . $command . '; expected=' . $expected . '; previous=' . (isset($matched['switch']) ? ($matched['switch'] ? '1' : '0') : 'unknown'));
             $result = $this->aha($state['credentials'], $state['sid'], $command, $matched['ain']);
+            $this->webTrace($trace, 'AHA command response=' . $this->webSwitchResult($result));
             if ($result === null) throw new RuntimeException('Switch command failed.');
             $confirmed = false;
             foreach ([0, 250000] as $delay) {
                 if ($delay > 0) usleep($delay);
                 $readback = $this->aha($state['credentials'], $state['sid'], 'getswitchstate', $matched['ain']);
+                $this->webTrace($trace, 'AHA getswitchstate read-back=' . $this->webSwitchResult($readback));
                 if ($readback === $expected) { $confirmed = true; break; }
             }
             if (!$confirmed) {
                 // Some AVM devices return "inval" for getswitchstate but are
                 // present in the full AHA device list. Verify that fallback.
+                $this->webTrace($trace, 'Trying inventory read-back fallback');
                 $list = $this->aha($state['credentials'], $state['sid'], 'getdevicelistinfos');
                 $xml = $list === null ? false : @simplexml_load_string($list);
                 if ($xml !== false) {
                     foreach ($xml->device as $dev) {
                         if (preg_replace('/\\s+/u', '', (string)$dev['identifier']) !==
                             preg_replace('/\\s+/u', '', $matched['ain'])) continue;
-                        if (trim((string)$dev->switch->state) === $expected) $confirmed = true;
+                        $fallbackState = trim((string)$dev->switch->state);
+                        $this->webTrace($trace, 'Inventory switch state=' . $this->webSwitchResult($fallbackState));
+                        if ($fallbackState === $expected) $confirmed = true;
                         break;
                     }
                 }
             }
+            $this->webTrace($trace, $confirmed ? 'Switch state verified' : 'Switch state not confirmed');
             if (!$confirmed) throw new RuntimeException('Switch state not yet confirmed; refresh status.');
         } elseif (($action === 'setpoint' || $action === 'mode') && $matched['type'] === 'thermostat') {
             if ($action === 'setpoint') {
@@ -278,38 +345,58 @@ trait FritzSmartHomeWebhook
             'Content-Type'=>'application/json; charset=utf-8',
             'Content-Security-Policy'=>"default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
         ];
-        $reply = static function(int $status, $data, array $extra=[]) use ($headers): array {
+        $method = strtoupper((string)($server['REQUEST_METHOD'] ?? 'GET'));
+        $trace = $method === 'POST' ? bin2hex(random_bytes(8)) : '';
+        $this->webTrace($trace, 'Request received');
+        $reply = function(int $status, $data, array $extra=[]) use ($headers, $trace): array {
+            $this->webTrace($trace, 'HTTP response ' . $status);
+            if ($trace !== '') $extra['X-Fritz-Request-ID'] = $trace;
             return ['status'=>$status,'headers'=>array_replace($headers,$extra),
                 'body'=>is_string($data) ? $data : json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)];
         };
-        $method = strtoupper((string)($server['REQUEST_METHOD'] ?? 'GET'));
         if (!in_array($method, ['GET','HEAD','POST'], true)) return $reply(405, ['error'=>'Method not allowed'], ['Allow'=>'GET, HEAD, POST']);
-        if (!$this->ReadPropertyBoolean('WebEnabled')) return $reply(503, ['error'=>'FRITZ! control page disabled.']);
+        if (!$this->ReadPropertyBoolean('WebEnabled')) {
+            $this->webTrace($trace, 'POST rejected: control page disabled');
+            return $reply(503, ['error'=>'FRITZ! control page disabled.']);
+        }
         $vault = $this->webVault();
-        if (!$vault || !function_exists('SEC_IsPortalAuthenticated')) return $reply(503, ['error'=>'A valid SecretsManager HTTPS portal is required.']);
+        if (!$vault || !function_exists('SEC_IsPortalAuthenticated')) {
+            $this->webTrace($trace, 'POST rejected: portal vault or authorization function unavailable');
+            return $reply(503, ['error'=>'A valid SecretsManager HTTPS portal is required.']);
+        }
         try {
+            $this->webTrace($trace, 'Checking passkey session');
             if (SEC_IsPortalAuthenticated($vault) !== true) {
+                $this->webTrace($trace, 'POST rejected: passkey authorization failed');
                 if ($method === 'GET' && !isset($query['view'])) {
                     return $reply(303, '', ['Location'=>'/hook/secrets_'.$vault.'?portal=1&return='.rawurlencode($this->webPath())]);
                 }
                 return $reply(401, ['error'=>'Passkey session required. Sign in again.']);
             }
+            $this->webTrace($trace, 'Passkey authorization accepted');
             $expected = $this->webOrigin((string)IPS_GetProperty($vault, 'PortalOrigin'));
             if ($expected === '' || $this->webOrigin('https://' . ($server['HTTP_HOST'] ?? '')) !== $expected) {
+                $this->webTrace($trace, 'POST rejected: HTTPS portal host mismatch');
                 return $reply(403, ['error'=>'Open this page through the SecretsManager HTTPS portal origin.']);
             }
             if ($method === 'POST') {
-                if (!$this->webValidPOST($server, $vault)) return $reply(403, ['error'=>'Invalid session-bound security token or origin.']);
-                if (strlen($body) > 16384) return $reply(413, ['error'=>'Request too large.']);
+                if (!$this->webValidPOST($server, $vault, $trace)) return $reply(403, ['error'=>'Invalid session-bound security token or origin.']);
+                if (strlen($body) > 16384) {
+                    $this->webTrace($trace, 'POST rejected: body too large');
+                    return $reply(413, ['error'=>'Request too large.']);
+                }
                 if (strtolower(trim(explode(';',(string)($server['CONTENT_TYPE'] ?? ''),2)[0])) !== 'application/json') {
+                    $this->webTrace($trace, 'POST rejected: content type is not JSON');
                     return $reply(415, ['error'=>'JSON body required.']);
                 }
                 $data = json_decode($body, true, 8, JSON_THROW_ON_ERROR);
                 if (!is_array($data)) throw new InvalidArgumentException('Invalid JSON body.');
+                $this->webTrace($trace, 'JSON request decoded');
                 if (($data['action'] ?? null) === 'bulk_setpoint') {
+                    $this->webTrace($trace, 'Command type: bulk_setpoint');
                     return $reply(200, $this->webBulkCommand($data));
                 }
-                return $reply(200, $this->webCommand($data));
+                return $reply(200, $this->webCommand($data, $trace));
             }
             if (($query['view'] ?? '') === 'state') {
                 $snapshot = $this->webInventory();
@@ -332,9 +419,11 @@ trait FritzSmartHomeWebhook
                 'Content-Security-Policy'=>"default-src 'none'; script-src 'nonce-$nonce'; style-src 'nonce-$nonce'; connect-src 'self'; img-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
             ]);
         } catch (JsonException | InvalidArgumentException $e) {
+            $this->webTrace($trace, $e instanceof JsonException ? 'POST rejected: invalid JSON' : 'POST rejected: invalid command or parameters');
             return $reply(422, ['error'=>$e->getMessage()]);
         } catch (Throwable $e) {
-            $this->logDebug('FRITZ! web request failed: ' . $e->getMessage());
+            $this->webTrace($trace, 'Request failed; last recorded stage identifies the failure location');
+            $this->logDebug('FRITZ! web request failed: ' . get_class($e));
             return $reply(503, ['error'=>'Request failed. Check the module Last Error / Debug variables or refresh the page.']);
         }
     }
