@@ -21,6 +21,8 @@ jobs:
         run: find FritzSmartHome -name '*.php' -print0 | xargs -0 -n1 php -l
       - name: Verify battery field parsing
         run: php tests/battery_parsing.php
+      - name: Verify POST diagnostics and switch outcomes
+        run: php tests/web_post_trace.php
       - name: Check embedded dashboard JavaScript
         run: |
           python3 - <<'PY'

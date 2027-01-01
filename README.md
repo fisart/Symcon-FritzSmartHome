@@ -67,3 +67,7 @@ The `getdevicelistinfos` AHA XML describes battery percentage (`0`–`100`) and 
 - The `Battery low` Boolean is updated only when a valid explicit low-battery flag exists. `DebugEnabled` records whether the percentage came from the `device` or `hkr` element.
 
 Regression scenarios reside in `tests/battery_parsing.php` and are executed by GitHub Actions alongside PHP lint. After updating the module, run `FSH_Poll(14706)` / `FSH_Poll(17688)` or await normal polling, then inspect `Battery %` and `Battery reading available` below each thermostat.
+
+## Web switching diagnostics (0.1.4 / build 5)
+
+Enable **DebugEnabled** on the FRITZ! Smart Home instance and retry the switch from the HTTPS page. In the IP-Symcon log, filter for `FRITZ! Smart Home #<instance ID>` and `Web POST`. Each POST has a random request ID (also returned in `X-Fritz-Request-ID`), tracing passkey authorization, request origin/CSRF checks, JSON decoding, AHA login, device matching, command response, switch read-back and final HTTP status. Device identifiers are hashed; credentials, cookies, tokens, request bodies and raw AVM responses are not logged. Ordinary GET and inventory polling do not produce new trace lines. If no request trace appears, check that DebugEnabled is on and inspect the browser's network status for the POST; the request may never have reached the module. Disable DebugEnabled when finished if no longer needed.
