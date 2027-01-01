@@ -88,4 +88,42 @@ check($r['status'] === 200 && $logs === [], 'Debug disabled must not block comma
 $h->debug = true;
 $r = $h->request(array_replace($server, ['REQUEST_METHOD'=>'GET']), '', ['view'=>'state']);
 check($r['status'] === 200 && $logs === [], 'GET must remain quiet');
-echo "Web POST trace tests passed\n";
+// IP-Symcon's embedded web server exports headers using HTTP_* keys.
+// Run full switch requests (not merely a parser unit test) against both forms.
+$native = $server;
+unset($native['CONTENT_TYPE']);
+$valid = [
+    ['HTTP_CONTENT_TYPE'=>'application/json'],
+    ['HTTP_CONTENT_TYPE'=>'Application/JSON; charset=UTF-8'],
+    ['CONTENT_TYPE'=>'application/json'],
+    ['CONTENT_TYPE'=>'', 'HTTP_CONTENT_TYPE'=>'application/json'],
+    ['CONTENT_TYPE'=>'application/json; charset=utf-8', 'HTTP_CONTENT_TYPE'=>'application/json'],
+];
+foreach ($valid as $headers) {
+    $logs = []; $subject = new Harness();
+    $r = $subject->request(array_replace($native,$headers), $body);
+    check($r['status'] === 200 && $subject->commands === 1 && !$subject->state, 'JSON header variant must reach AHA');
+    see('JSON content type accepted via');
+    if (isset($headers['HTTP_CONTENT_TYPE'])) see('HTTP_CONTENT_TYPE');
+    see('Switch state verified'); correlate($r);
+}
+$invalid = [
+    [],
+    ['CONTENT_TYPE'=>'', 'HTTP_CONTENT_TYPE'=>' '],
+    ['HTTP_CONTENT_TYPE'=>'text/plain'],
+    ['HTTP_CONTENT_TYPE'=>'application/jsonp'],
+    ['HTTP_CONTENT_TYPE'=>'application/x-www-form-urlencoded'],
+    ['CONTENT_TYPE'=>'application/json', 'HTTP_CONTENT_TYPE'=>'text/plain'],
+    ['CONTENT_TYPE'=>'text/plain', 'HTTP_CONTENT_TYPE'=>'application/json'],
+    ['HTTP_CONTENT_TYPE'=>['application/json']],
+    ['CONTENT_TYPE'=>null, 'HTTP_CONTENT_TYPE'=>'application/json'],
+    ['HTTP_CONTENT_TYPE'=>'; charset=UTF-8'],
+];
+foreach ($invalid as $headers) {
+    $logs = []; $subject = new Harness();
+    $r = $subject->request(array_replace($native,$headers), $body);
+    check($r['status'] === 415 && $subject->commands === 0 && $subject->state, 'Invalid MIME type must not reach AHA');
+    see('POST rejected:'); see('HTTP response 415'); correlate($r);
+}
+
+echo "Web POST trace and Symcon content-type tests passed\n";

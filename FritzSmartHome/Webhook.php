@@ -151,6 +151,34 @@ trait FritzSmartHomeWebhook
         return $valid;
     }
 
+    // The Symcon web server exposes the Content-Type header as HTTP_CONTENT_TYPE.
+    // Standard PHP uses CONTENT_TYPE. Require JSON in every nonempty alias;
+    // never let a valid alias override a conflicting or malformed one.
+    private function webJSONContentType(array $server, string $trace): bool
+    {
+        $accepted = [];
+        foreach (['CONTENT_TYPE', 'HTTP_CONTENT_TYPE'] as $key) {
+            if (!array_key_exists($key, $server)) continue;
+            if (!is_string($server[$key])) {
+                $this->webTrace($trace, 'POST rejected: malformed ' . $key);
+                return false;
+            }
+            if (trim($server[$key]) === '') continue;
+            $type = strtolower(trim(explode(';', $server[$key], 2)[0]));
+            if ($type !== 'application/json') {
+                $this->webTrace($trace, 'POST rejected: non-JSON or conflicting ' . $key);
+                return false;
+            }
+            $accepted[] = $key;
+        }
+        if ($accepted === []) {
+            $this->webTrace($trace, 'POST rejected: JSON content type missing');
+            return false;
+        }
+        $this->webTrace($trace, 'JSON content type accepted via ' . implode(' and ', $accepted));
+        return true;
+    }
+
     private function webInventory(string $trace = ''): array
     {
         $this->webTrace($trace, 'Reading FRITZ!Box credentials');
@@ -385,10 +413,7 @@ trait FritzSmartHomeWebhook
                     $this->webTrace($trace, 'POST rejected: body too large');
                     return $reply(413, ['error'=>'Request too large.']);
                 }
-                if (strtolower(trim(explode(';',(string)($server['CONTENT_TYPE'] ?? ''),2)[0])) !== 'application/json') {
-                    $this->webTrace($trace, 'POST rejected: content type is not JSON');
-                    return $reply(415, ['error'=>'JSON body required.']);
-                }
+                if (!$this->webJSONContentType($server, $trace)) return $reply(415, ['error'=>'JSON body required.']);
                 $data = json_decode($body, true, 8, JSON_THROW_ON_ERROR);
                 if (!is_array($data)) throw new InvalidArgumentException('Invalid JSON body.');
                 $this->webTrace($trace, 'JSON request decoded');
