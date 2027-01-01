@@ -14,7 +14,7 @@
 <div id="notice" class="notice" hidden role="status" aria-live="polite"></div>
 <div class="bulk"><div><div class="bulk-title">Set all thermostat targets</div><div class="bulk-help">Apply the same temperature to every online thermostat on this FRITZ!Box instance. Other FRITZ!Boxes remain unchanged.</div></div><div class="bulk-action"><label for="bulkTemperature">°C</label><input id="bulkTemperature" type="number" min="8" max="28" step="0.5" value="21"><button id="bulkButton" class="primary" type="button">Apply to all</button></div></div>
 <section aria-labelledby="thermHeading"><div class="section-top"><h2 id="thermHeading">Thermostats</h2><span class="small" id="thermCount"></span></div><div class="grid" id="thermostats"><div class="placeholder">Loading thermostats…</div></div></section>
-<section aria-labelledby="socketHeading"><div class="section-top"><h2 id="socketHeading">Smart sockets</h2><span class="small" id="socketCount"></span></div><div class="grid" id="sockets"><div class="placeholder">Loading sockets…</div></div></section>
+<section aria-labelledby="socketHeading"><div class="section-top"><h2 id="socketHeading">Smart sockets</h2><span class="small" id="socketCount"></span></div><p class="help">Today starts at the site’s midnight. Last 30 days is a rolling period. — means insufficient archive history, a counter reset or an unavailable reading.</p><div class="grid" id="sockets"><div class="placeholder">Loading sockets…</div></div></section>
 <footer class="footer">Instance {{INSTANCE}} · The displayed temperatures and switching states come from FRITZ!Box AHA. A confirmed thermostat setpoint does not verify physical valve motion. All actions require an authenticated HTTPS session.</footer>
 </main>
 <script nonce="{{NONCE}}">
@@ -80,9 +80,11 @@ function thermostat(d){
 }
 function socket(d){
  const card=cardBase(d),stats=element('div','stats');
+ const energy=x=>typeof x==='number'&&Number.isFinite(x)?x.toLocaleString(undefined,{minimumFractionDigits:3,maximumFractionDigits:3})+' kWh':'—';
  stats.append(metric('Switch',d.switch===null?'Unknown':d.switch?'ON':'OFF'),
-   metric('Power',val(d.powerW,' W')),metric('Energy',val(d.energyKWh,' kWh')),
-   metric('Temperature',val(d.temperature,' °C')));
+   metric('Temperature',val(d.temperature,' °C')),
+   metric('Current power',val(d.powerW,' W')),metric('Today',energy(d.energyTodayKWh)),
+   metric('Last 30 days',energy(d.energy30DaysKWh)),metric('Total accumulated',energy(d.energyKWh)));
  card.append(stats);const controls=element('div','controls');controls.append(element('div','controls-label','Power'));
  const b=control(d.switch?'Switch OFF':'Switch ON','primary',button=>command(button,{action:'switch',ain:d.ain,value:!d.switch},d.name+': new state confirmed.'));
  b.disabled=!d.online||d.switch===null;controls.append(b);card.append(controls);return card;

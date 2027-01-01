@@ -9,6 +9,27 @@ function IPS_LogMessage($sender, $message) { $GLOBALS['logs'][] = $sender . ' ' 
 function IPS_InstanceExists($id) { return $id === 42; }
 function IPS_GetInstance($id) { return ['ModuleInfo'=>['ModuleID'=>'{7C5A3841-3F7B-4D2A-9E1C-5B6D8F9A0E12}']]; }
 function IPS_GetProperty($id, $name) { return $name === 'PortalEnabled' ? true : 'https://portal.example.test'; }
+function IPS_GetInstanceListByModuleID($id) { return [123]; }
+function IPS_GetObjectIDByIdent($ident,$parent) {
+    if ($parent === 14706 && $ident === 'Device_' . substr(sha1('12345 678901'),0,16)) return 222;
+    if ($parent === 222 && $ident === 'D' . substr(sha1('12345 678901'),0,12) . '_EnergyKWh') return 333;
+    return false;
+}
+function IPS_VariableExists($id) { return $id === 333; }
+function AC_GetLoggingStatus($archive,$variable) { return $archive === 123 && $variable === 333; }
+function AC_GetLoggedValues($archive,$variable,$from,$to,$limit) {
+    ++$GLOBALS['archiveReads'];
+    $now = time();
+    $today = strtotime('today');
+    $rows = [
+        ['TimeStamp'=>$now - 5, 'Value'=>1970.770],
+        ['TimeStamp'=>$today - 60, 'Value'=>1970.759],
+        ['TimeStamp'=>$now - 30*86400 - 60, 'Value'=>1969.727],
+    ];
+    usort($rows, static fn($a,$b) => $b['TimeStamp'] <=> $a['TimeStamp']);
+    return array_slice(array_values(array_filter($rows,static fn($r) => $r['TimeStamp'] >= $from && $r['TimeStamp'] <= $to)),0,$limit);
+}
+$GLOBALS['archiveReads'] = 0;
 function SEC_IsPortalAuthenticated($id) { return $GLOBALS['authenticated']; }
 
 final class Harness
@@ -22,6 +43,7 @@ final class Harness
 
     private function ReadPropertyBoolean($name) { return $name === 'DebugEnabled' ? $this->debug : true; }
     private function ReadPropertyInteger($name) { return 42; }
+    private function vid(string $ain, string $suffix): string { return 'D'.substr(sha1($ain),0,12).'_'.$suffix; }
     private function ReadAttributeString($name) { return 'dummy-CSRF-key'; }
     private function logDebug($message) {}
     private function credentials() { return ['host'=>'https://fritz.example.test', 'pass'=>'dummy-password']; }
@@ -29,7 +51,7 @@ final class Harness
     private function aha($credentials, $sid, $cmd, $ain = '', $param = null) {
         if ($cmd === 'getdevicelistinfos') {
             return '<devicelist><device identifier="12345 678901"><name>Tempest</name><present>1</present><switch><state>'
-                . ($this->state ? '1' : '0') . '</state></switch></device></devicelist>';
+                . ($this->state ? '1' : '0') . '</state></switch><powermeter><power>570</power><energy>1970771</energy></powermeter></device></devicelist>';
         }
         if ($cmd === 'setswitchoff' || $cmd === 'setswitchon') {
             ++$this->commands;
@@ -86,8 +108,14 @@ $logs = []; $h->debug = false; $h->change = true;
 $r = $h->request($server, $body);
 check($r['status'] === 200 && $logs === [], 'Debug disabled must not block command');
 $h->debug = true;
+check($GLOBALS['archiveReads'] === 0, 'POST must not read energy history');
 $r = $h->request(array_replace($server, ['REQUEST_METHOD'=>'GET']), '', ['view'=>'state']);
 check($r['status'] === 200 && $logs === [], 'GET must remain quiet');
+$d = json_decode($r['body'],true,512,JSON_THROW_ON_ERROR)['devices'][0];
+check(abs($d['powerW']-0.57)<0.000001 && abs($d['energyKWh']-1970.771)<0.000001, 'Live power and total conversion');
+check(abs($d['energyTodayKWh']-0.012)<0.000001 && abs($d['energy30DaysKWh']-1.044)<0.000001,
+    'Archive period readings on the state endpoint');
+$archiveReadsAfterGet = $GLOBALS['archiveReads'];
 // IP-Symcon's embedded web server exports headers using HTTP_* keys.
 // Run full switch requests (not merely a parser unit test) against both forms.
 $native = $server;
@@ -126,4 +154,5 @@ foreach ($invalid as $headers) {
     see('POST rejected:'); see('HTTP response 415'); correlate($r);
 }
 
-echo "Web POST trace and Symcon content-type tests passed\n";
+check($GLOBALS['archiveReads'] === $archiveReadsAfterGet, 'Switch POST regression: no archive reads');
+echo "Web POST trace, Symcon content-type and energy state tests passed\n";
